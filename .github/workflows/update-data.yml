@@ -1,6 +1,12 @@
 name: Validate public debt data
 
 on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - '.github/workflows/update-data.yml'
   workflow_dispatch:
     inputs:
       verify_public_endpoint:
@@ -61,6 +67,7 @@ jobs:
             output/data/quality/validation_report.csv
             output/data/quality/validation_report.json
             output/data/quality/validation_summary.json
+            output/data/final/treasury_maturity_profile.csv
             output/data/public/debito-pubblico.json
           if-no-files-found: ignore
 

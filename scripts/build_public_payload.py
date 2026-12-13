@@ -19,6 +19,10 @@ PUBLIC_PAYLOAD_FILE = PUBLIC_DIR / "debito-pubblico.json"
 TOTAL_DEBT_CODE = "FPI_FP.M.IT.S13.MGD.SBI3.101.112.FAV.EUR.EDP"
 DEBT_TO_GDP_CODE = "FPI_FP.A.IT.S13.MGD.888.101.112.FAV.PGDP.EDP"
 
+AVERAGE_LIFE_CODE = "FPI_FP.M.IT.S13.MGD10.SBI3.101.112.FAV.AA.EDP"
+EU_LOANS_CODE = "FPI_FP.M.IT.S1311.F42.S212.101.112.FAV.EUR.EDP"
+STRUCTURE = "debt_by_original_maturity_currency_residency"
+
 DATASET_FILES = {
     "debt_by_instrument": "debt_by_instrument.csv",
     "debt_by_holder": "debt_by_holder.csv",
@@ -46,7 +50,7 @@ SECTION_LABELS = {
 COMPOSITION_CODES = {
     "debt_by_instrument": [
         "FPI_FP.M.IT.S13.F2.SBI3.101.112.FAV.EUR.EDP",
-        "FPI_FP.M.IT.S13.F2PO.SBI3.101.112.FAV.EUR.EDP",
+        EU_LOANS_CODE,  # F2 comprende già la raccolta postale F2PO.
         "FPI_FP.M.IT.S13.F31.SBI3.101.112.FAV.EUR.EDP",
         "FPI_FP.M.IT.S13.F32.SBI3.101.112.FAV.EUR.EDP",
         "FPI_FP.M.IT.S13.F4.SBI2.101.112.FAV.EUR.EDP",
@@ -70,6 +74,34 @@ COMPOSITION_CODES = {
         "FPI_FP.M.IT.S1314.MGD.SBI3.101.112.FAV.EUR.EDP",
     ],
 }
+
+EXTRA_COMPOSITIONS = {
+    "debt_by_original_term": ("Scadenza originaria", [
+        ("MGD14.SBI3", "Fino a 1 anno"), ("MGD01.SBI3", "Oltre 1 anno"),
+    ]),
+    "debt_by_currency": ("Valuta del debito", [
+        ("MGD11.SBI3", "Euro"), ("MGD04.SBI3", "Altre valute"),
+    ]),
+    "debt_by_residency": ("Residenza dei creditori", [
+        ("MGD.SBI122", "Residenti"), ("MGD.S2", "Non residenti"),
+    ]),
+}
+COMPOSITION_LABELS = {
+    EU_LOANS_CODE: "Prestiti delle istituzioni europee",
+    "FPI_FP.M.IT.S1311.MGD.SBI3.101.112.FAV.EUR.EDP": "Amministrazioni centrali",
+    "FPI_FP.M.IT.S1313.MGD.SBI3.101.112.FAV.EUR.EDP": "Amministrazioni locali",
+    "FPI_FP.M.IT.S1314.MGD.SBI3.101.112.FAV.EUR.EDP": "Enti di previdenza e assistenza",
+    "FPI_FP.M.IT.S13.F4.SBI2.101.112.FAV.EUR.EDP": "Altre passività",
+    "FPI_FP.M.IT.S13.F4.SBI51.101.112.FAV.EUR.EDP": "Prestiti di banche e fondi monetari",
+    "FPI_FP.M.IT.S13.MGD.S12BI1.101.112.FAV.EUR.EDP": "Altre istituzioni finanziarie monetarie",
+}
+for key, (title, items) in EXTRA_COMPOSITIONS.items():
+    COMPOSITION_CODES[key] = []
+    for part, label in items:
+        code = f"FPI_FP.M.IT.S13.{part}.101.112.FAV.EUR.EDP"
+        COMPOSITION_CODES[key].append(code)
+        COMPOSITION_LABELS[code] = label
+
 
 FOCUS_CODES = {
     "debt_deposits_and_liquid_assets": [
@@ -236,7 +268,7 @@ def point_from_value(date, value_mln):
     return [
         date,
         value_mln,
-        round(value_mln / 1000, 3),
+        round(value_mln / 1000, 6),
     ]
 
 
@@ -324,36 +356,58 @@ def section_latest(records, codes):
 
 def latest_composition(records, dataset):
     codes = COMPOSITION_CODES.get(dataset, [])
-    selected_records = [find_record(records, code) for code in codes]
-    total_record = find_record(records, TOTAL_DEBT_CODE)
-    common_records = [record for record in selected_records if record]
-    if total_record:
-        common_records.append(total_record)
-    composition_date = latest_common_date(common_records)
+    if not codes:
+        return []
+    selected = [find_record(records, code) for code in codes]
+    stock = find_record(records, TOTAL_DEBT_CODE)
+    if not stock or not all(selected):
+        raise ValueError(f"{dataset}: manca una componente o lo stock di riferimento")
+    date = latest_common_date(selected + [stock])
+    if not date:
+        raise ValueError(f"{dataset}: nessuna data comune")
+    total = point_at_date(stock, date)[1]
+    if total <= 0:
+        raise ValueError(f"{dataset}: denominatore non positivo")
 
     rows = []
-    for code, record in zip(codes, selected_records):
-        if record is None:
-            continue
-        point = point_at_date(record, composition_date) if composition_date else latest_point(record.get("points", []))
-        if point is None:
-            continue
+    for code, record in zip(codes, selected):
+        point = point_at_date(record, date)
         rows.append({
             "series_id": code,
-            "label": record["label"],
+            "label": COMPOSITION_LABELS.get(code, record["label"]),
             "official_label": record["official_label"],
-            "date": point[0],
+            "date": date,
             "value_mln_eur": point[1],
             "value_bln_eur": point[2],
+            "share_percent": round(point[1] / total * 100, 5),
         })
-
-    total_point = point_at_date(total_record, composition_date) if total_record and composition_date else None
-    total = total_point[1] if total_point else None
-    if not total:
-        total = sum(row["value_mln_eur"] for row in rows)
-    for row in rows:
-        row["share_percent"] = round(row["value_mln_eur"] / total * 100, 2) if total else None
+    # Gli importi BDS sono arrotondati a un decimo di milione per voce.
+    gap = sum(row["value_mln_eur"] for row in rows) - total
+    if abs(gap) > (len(rows) + 1) * 0.05 + 1e-6:
+        raise ValueError(f"{dataset}: differenza di {gap:.3f} milioni al {date}")
     return sorted(rows, key=lambda row: row["value_mln_eur"], reverse=True)
+
+
+def add_structure_sections(sections, series):
+    records = [r for r in series if r["dataset"] == STRUCTURE]
+    for key, (title, _) in EXTRA_COMPOSITIONS.items():
+        rows = latest_composition(records, key)
+        sections[key] = {
+            "label": title, "table_code": "TCCE0350", "series": COMPOSITION_CODES[key],
+            "composition": rows, "latest": rows,
+        }
+
+
+def normalize_units(record):
+    """Le serie non monetarie della BDS non vanno divise per mille."""
+    code = record["series_id"].split(".")[-2]
+    field = {"PGDP": "value_percent_gdp", "PT": "value_percent", "AA": "value_years"}.get(code)
+    if field:
+        record["point_schema"] = ["date", field]
+        record["points"] = [point[:2] for point in record["points"]]
+        record["latest_" + field] = record.pop("latest_value_mln_eur")
+        record.pop("latest_value_bln_eur", None)
+    return record
 
 
 def load_bankitalia_sections(labels, official_by_column):
@@ -362,6 +416,8 @@ def load_bankitalia_sections(labels, official_by_column):
     for dataset, file_name in DATASET_FILES.items():
         df = read_csv_if_exists(final_path(file_name))
         if df.empty:
+            if dataset in COMPOSITION_CODES or dataset == STRUCTURE:
+                raise ValueError(f"{dataset}: manca la tavola BDS")
             sections[dataset] = {
                 "label": SECTION_LABELS.get(dataset, dataset),
                 "series": [],
@@ -373,14 +429,16 @@ def load_bankitalia_sections(labels, official_by_column):
         records = build_series_records(dataset, table_code, df, labels, official_by_column)
         all_series.extend(records)
         focus_codes = FOCUS_CODES.get(dataset, [])
+        composition = latest_composition(records, dataset)
         sections[dataset] = {
             "label": SECTION_LABELS.get(dataset, dataset),
             "table_code": table_code,
             "series": [record["series_id"] for record in records],
-            "latest": section_latest(records, focus_codes or COMPOSITION_CODES.get(dataset, [])),
-            "composition": latest_composition(records, dataset),
+            "latest": composition or section_latest(records, focus_codes),
+            "composition": composition,
         }
-    return all_series, sections
+    add_structure_sections(sections, all_series)
+    return [normalize_units(r) for r in all_series], sections
 
 
 def build_debt_main_series(series):
@@ -389,6 +447,7 @@ def build_debt_main_series(series):
     return {
         "total_debt": total,
         "debt_to_gdp": debt_to_gdp,
+        "average_residual_life": find_record(series, AVERAGE_LIFE_CODE),
     }
 
 
@@ -404,7 +463,7 @@ def build_kpis(main_series, rates, debt_cost, security_yields, maturity_profile)
     debt_to_gdp = main_series.get("debt_to_gdp")
     latest_rate = latest_security_yield(security_yields, "btp_10y")
     debt_cost_latest = debt_cost.get("measures", {}).get("nominal", {}).get("latest") if debt_cost else None
-    weighted_average_residual_years = maturity_profile.get("weighted_average_residual_years") if maturity_profile else None
+    life = main_series.get("average_residual_life")
     kpis = []
     if total:
         kpis.append({
@@ -418,17 +477,17 @@ def build_kpis(main_series, rates, debt_cost, security_yields, maturity_profile)
         kpis.append({
             "id": "debt_to_gdp",
             "label": "Debito/PIL",
-            "value": debt_to_gdp["latest_value_mln_eur"],
+            "value": debt_to_gdp["latest_value_percent_gdp"],
             "unit": "% PIL",
             "date": debt_to_gdp["latest_date"],
         })
-    if weighted_average_residual_years is not None:
+    if life:
         kpis.append({
             "id": "average_residual_life",
-            "label": "Vita media residua",
-            "value": weighted_average_residual_years,
+            "label": "Vita residua del debito",
+            "value": life["latest_value_years"],
             "unit": "anni",
-            "date": maturity_profile.get("snapshot_date"),
+            "date": life["latest_date"],
         })
     if latest_rate:
         kpis.append({
@@ -441,7 +500,7 @@ def build_kpis(main_series, rates, debt_cost, security_yields, maturity_profile)
     if debt_cost_latest:
         kpis.append({
             "id": "debt_cost",
-            "label": "Costo del debito",
+            "label": "Interessi passivi",
             "value": debt_cost_latest["value_bln_eur"],
             "unit": "mld euro",
             "date": debt_cost_latest["date"],
@@ -612,22 +671,43 @@ def weighted_average_residual_years(df, snapshot_date):
     return round(weighted / total, 3) if total else None
 
 
+def outstanding_securities(df):
+    """Il file annuale del MEF include anche titoli già rimborsati in corso d'anno."""
+    snapshots = pd.to_datetime(df["snapshot_date"], errors="coerce", format="%Y-%m-%d")
+    if not snapshots.notna().any():
+        raise ValueError("Manca la data di riferimento MEF")
+    snapshot = snapshots.max()
+    current = df.loc[snapshots == snapshot].copy()
+    due = pd.to_datetime(current["maturity_date"], errors="coerce", format="%Y-%m-%d")
+    if due.isna().any():
+        raise ValueError("Scadenza MEF non valida")
+    current = current.loc[due > snapshot].copy()
+    if "issue_date" in current:
+        issue = pd.to_datetime(current["issue_date"], errors="coerce", format="%Y-%m-%d")
+        current = current.loc[issue.isna() | (issue <= snapshot)].copy()
+    current["amount_eur_revalued_num"] = current["amount_eur_revalued"].map(amount_record)
+    current["amount_eur_nominal_num"] = current["amount_eur_nominal"].map(amount_record) if "amount_eur_nominal" in current else None
+    current = current.loc[current["amount_eur_revalued_num"] > 0].copy()
+    if current.empty:
+        raise ValueError("Nessuna scadenza successiva alla data MEF")
+    if "security_id" in current:
+        ids = current["security_id"].astype("string").str.strip().str.upper()
+        is_isin = ids.str.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", na=False)
+        current.loc[is_isin, "security_id"] = ids[is_isin]
+        duplicate = current.duplicated(["security_id", "maturity_date", "amount_eur_revalued_num"])
+        current = current.loc[~(is_isin & duplicate)].copy()
+    dates = due.loc[current.index]
+    current["maturity_year"] = dates.dt.year.astype(str)
+    current["maturity_quarter"] = "Q" + dates.dt.quarter.astype(str)
+    return current, snapshot.date().isoformat()
+
+
 def build_maturity_profile():
     df = read_csv_if_exists(PROCESSED_DIR / "final" / "treasury_maturity_profile.csv")
     if df.empty or "snapshot_date" not in df.columns:
         return {}
 
-    snapshots = [value for value in df["snapshot_date"].astype(str).tolist() if value]
-    if not snapshots:
-        return {}
-    snapshot_date = max(snapshots)
-    latest = df[df["snapshot_date"].astype(str) == snapshot_date].copy()
-    if latest.empty:
-        return {}
-
-    latest["amount_eur_revalued_num"] = latest["amount_eur_revalued"].map(amount_record)
-    latest["amount_eur_nominal_num"] = latest["amount_eur_nominal"].map(amount_record) if "amount_eur_nominal" in latest.columns else None
-    latest = latest[latest["amount_eur_revalued_num"].notna()]
+    latest, snapshot_date = outstanding_securities(df)
     total_revalued = float(latest["amount_eur_revalued_num"].sum())
     weighted_years = weighted_average_residual_years(latest, snapshot_date)
 
@@ -664,6 +744,9 @@ def build_maturity_profile():
         "source": "MEF - Dipartimento del Tesoro",
         "dataset": "Scadenze suddivise per anno",
         "snapshot_date": snapshot_date,
+        "outstanding_only": True,
+        "security_count": len(latest),
+        "first_maturity": latest["maturity_date"].min(),
         "label": "Profilo scadenze",
         "description": "Ammontare dei titoli in circolazione per anno e trimestre di scadenza.",
         "value_basis": "Circolante Euro rivalutato",
@@ -714,11 +797,6 @@ def build_public_payload():
     security_yields = build_security_yields()
     debt_cost = build_debt_cost()
     maturity_profile = build_maturity_profile()
-    dates = [
-        record.get("latest_date")
-        for record in series
-        if record.get("latest_date")
-    ]
     debt_cost_latest = debt_cost.get("measures", {}).get("nominal", {}).get("latest") if debt_cost else None
     payload = {
         "meta": {
@@ -726,11 +804,13 @@ def build_public_payload():
             "generated_by": "Debito_pubblico_italiano",
             "public_url": "https://data.nazarenolecis.com/debito-pubblico/data.json",
             "source_repo": "Debito_pubblico_italiano",
-            "latest_bankitalia_date": max(dates) if dates else None,
+            "latest_bankitalia_date": main_series["total_debt"]["latest_date"],
             "latest_debt_cost_date": debt_cost_latest.get("date") if debt_cost_latest else None,
             "description": "Dati ufficiali elaborati sul debito pubblico italiano.",
         },
         "record_schema": {
+            "debt_to_gdp_points": ["date", "value_percent_gdp"],
+            "average_life_points": ["date", "value_years"],
             "series_points": ["date", "value_mln_eur", "value_bln_eur"],
             "debt_cost_nominal_points": ["date", "value_mln_eur", "value_bln_eur"],
             "debt_cost_percent_gdp_points": ["date", "value_percent_gdp"],
@@ -749,10 +829,10 @@ def build_public_payload():
         "sources": build_sources(),
         "notes": [
             "I valori monetari Banca d'Italia sono in milioni di euro; nelle visualizzazioni sono convertiti anche in miliardi di euro.",
-            "Le composizioni usano le serie ufficiali selezionate per evitare doppio conteggio tra aggregati e sotto-aggregati.",
+            "Ogni composizione usa il debito lordo alla data comune più recente. La raccolta postale è già inclusa in monete e depositi. I prestiti delle istituzioni europee figurano separatamente.",
             "I tassi selezionabili sono serie mensili Banca d'Italia sui rendimenti lordi all'emissione dei titoli di Stato.",
-            "Il costo del debito e la voce Eurostat D41PAY, interessi passivi delle Amministrazioni pubbliche, in milioni di euro e in percentuale del PIL.",
-            "Il profilo scadenze usa i file MEF Scadenze suddivise per anno e aggrega il circolante rivalutato per anno e trimestre di scadenza.",
+            "Gli interessi passivi delle Amministrazioni pubbliche sono la voce D41PAY di Eurostat. Sono flussi annui, espressi in miliardi di euro o in percentuale del PIL.",
+            "La vita media del debito è quella pubblicata dalla Banca d’Italia nella tavola TCCE0325. Per i soli titoli del Tesoro si usa la media delle scadenze residue, ponderata per il circolante rivalutato alla data del prospetto MEF.",
         ],
     }
     return payload
