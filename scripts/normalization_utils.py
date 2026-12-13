@@ -176,6 +176,12 @@ def parse_date_like(value):
     if text == "":
         return ""
 
+    # Excel esporta anche timestamp ISO. dayfirst=True scambia giorno e mese
+    # per date come 2026-12-01, con effetti sul trimestre di rimborso.
+    iso = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T].*)?$", text)
+    if iso:
+        stamp = pd.to_datetime("-".join(iso.groups()), format="%Y-%m-%d", errors="coerce")
+        return "" if pd.isna(stamp) else stamp.date().isoformat()
     lowered = text.lower().replace(".", "-")
     month_match = re.search(r"\b(\d{1,2})[-/\s]+([a-z]+)[-/\s]+(\d{4})\b", lowered)
     if month_match:

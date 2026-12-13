@@ -4,6 +4,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -35,7 +36,9 @@ def load_json_file(path):
 
 
 def fetch_public_payload():
-    request = Request(PUBLIC_ENDPOINT_URL, headers={"User-Agent": "debt-data-pipeline/1.0"})
+    separator = "&" if "?" in PUBLIC_ENDPOINT_URL else "?"
+    url = PUBLIC_ENDPOINT_URL + separator + urlencode({"check": datetime.now(timezone.utc).isoformat()})
+    request = Request(url, headers={"User-Agent": "debt-data-pipeline/1.0", "Cache-Control": "no-cache"})
     with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.load(response)
 
@@ -83,7 +86,7 @@ def assert_source_dates_not_older(local_payload, public_payload):
     for field in SOURCE_DATE_FIELDS:
         local_date = local_meta.get(field)
         public_date = public_meta.get(field)
-        if local_date and public_date and public_date < local_date:
+        if local_date and (not public_date or public_date < local_date):
             stale_fields.append(f"{field}: pubblico {public_date}, locale {local_date}")
     if stale_fields:
         raise AssertionError("endpoint pubblico non allineato alle fonti: " + "; ".join(stale_fields))
@@ -95,7 +98,7 @@ def assert_kpi_dates_not_older(local_payload, public_payload):
     stale_kpis = []
     for identifier, local_date in local_dates.items():
         public_date = public_dates.get(identifier)
-        if public_date and public_date < local_date:
+        if not public_date or public_date < local_date:
             stale_kpis.append(f"{identifier}: pubblico {public_date}, locale {local_date}")
     if stale_kpis:
         raise AssertionError("KPI pubblici non allineati: " + "; ".join(stale_kpis))
