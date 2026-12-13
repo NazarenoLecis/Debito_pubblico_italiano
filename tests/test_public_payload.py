@@ -21,15 +21,23 @@ class PublicPayloadTests(unittest.TestCase):
         frame = pd.DataFrame([
             ["2026-08-31", "2027-01-10", "2026-01-01", "IT0000000000", 40],
             ["2026-09-30", "2026-09-30", "2026-01-01", "IT0000000001", 10],
-            ["2026-09-30", "2026-12-01", "2026-01-01", "IT0000000002", 12],
+            ["2026-09-30", "2026-12-01", "2026-01-01", "IT0000000002 (3)", 12],
             ["2026-09-30", "2026-12-01", "2026-01-01", "IT0000000002", 12],
             ["2026-09-30", "2027-01-01", "2026-01-01", "IT0000000003", 15],
             ["2026-09-30", "2027-01-01", "2026-11-01", "IT0000000004", 14],
+            ["2026-09-30", "2027-01-01", "2026-01-01", "SURE", 13],
+            ["2026-09-30", "2032-01-01", "2026-01-01", "NGEU ago.2021/set.2051", 15],
+            ["2026-09-30", "2026-12-01", "", "IT0000000002", 1],
         ], columns=["snapshot_date", "maturity_date", "issue_date", "security_id", "amount_eur_revalued"])
+        frame["currency"] = ["EUR"] * 4 + ["USD"] + ["EUR"] * 3 + ["14"]
         rows, date = b.outstanding_securities(frame)
         self.assertEqual(date, "2026-09-30")
         self.assertEqual(rows["maturity_quarter"].tolist(), ["Q4", "Q1"])
         self.assertEqual(rows["amount_eur_revalued_num"].sum(), 27)
+        self.assertEqual(rows["security_id"].tolist(), ["IT0000000002", "IT0000000003"])
+        frame.loc[2, "amount_eur_revalued"] = 20
+        with self.assertRaises(ValueError):
+            b.outstanding_securities(frame)
 
     def test_composition(self):
         def series(code, value):

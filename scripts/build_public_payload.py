@@ -678,24 +678,30 @@ def outstanding_securities(df):
         raise ValueError("Manca la data di riferimento MEF")
     snapshot = snapshots.max()
     current = df.loc[snapshots == snapshot].copy()
+    # Nel CSV convivono il calendario dei titoli, le rate SURE/NGEU e una
+    # seconda tabella per ISIN che riporta il numero della tranche in colonna 6.
+    # Solo la tabella dei titoli ha insieme ISIN, data di emissione e valuta.
+    currency = current["currency"].astype("string").str.strip().str.upper()
+    current = current.loc[currency.str.fullmatch(r"[A-Z]{3}", na=False)].copy()
+    ids = current["security_id"].astype("string").str.strip().str.upper()
+    ids = ids.str.replace(r"\s*\(\d+\)$", "", regex=True)
+    current = current.loc[ids.str.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", na=False)].copy()
+    current["security_id"] = ids.loc[current.index]
     due = pd.to_datetime(current["maturity_date"], errors="coerce", format="%Y-%m-%d")
-    if due.isna().any():
-        raise ValueError("Scadenza MEF non valida")
-    current = current.loc[due > snapshot].copy()
-    if "issue_date" in current:
-        issue = pd.to_datetime(current["issue_date"], errors="coerce", format="%Y-%m-%d")
-        current = current.loc[issue.isna() | (issue <= snapshot)].copy()
+    issue = pd.to_datetime(current["issue_date"], errors="coerce", format="%Y-%m-%d")
+    if due.isna().any() or issue.isna().any() or (issue >= due).any():
+        raise ValueError("Date di emissione o scadenza MEF non valide")
+    current = current.loc[(issue <= snapshot) & (due > snapshot)].copy()
     current["amount_eur_revalued_num"] = current["amount_eur_revalued"].map(amount_record)
     current["amount_eur_nominal_num"] = current["amount_eur_nominal"].map(amount_record) if "amount_eur_nominal" in current else None
+    if current["amount_eur_revalued_num"].isna().any() or (current["amount_eur_revalued_num"] < 0).any():
+        raise ValueError("Importo MEF non valido")
     current = current.loc[current["amount_eur_revalued_num"] > 0].copy()
     if current.empty:
         raise ValueError("Nessuna scadenza successiva alla data MEF")
-    if "security_id" in current:
-        ids = current["security_id"].astype("string").str.strip().str.upper()
-        is_isin = ids.str.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]", na=False)
-        current.loc[is_isin, "security_id"] = ids[is_isin]
-        duplicate = current.duplicated(["security_id", "maturity_date", "amount_eur_revalued_num"])
-        current = current.loc[~(is_isin & duplicate)].copy()
+    current = current.drop_duplicates(["security_id", "issue_date", "maturity_date", "amount_eur_revalued_num"])
+    if current["security_id"].duplicated().any():
+        raise ValueError("Più importi o date per lo stesso titolo MEF")
     dates = due.loc[current.index]
     current["maturity_year"] = dates.dt.year.astype(str)
     current["maturity_quarter"] = "Q" + dates.dt.quarter.astype(str)
@@ -705,7 +711,7 @@ def outstanding_securities(df):
 def build_maturity_profile():
     df = read_csv_if_exists(PROCESSED_DIR / "final" / "treasury_maturity_profile.csv")
     if df.empty or "snapshot_date" not in df.columns:
-        return {}
+        raise ValueError("Prospetto MEF assente o senza data")
 
     latest, snapshot_date = outstanding_securities(df)
     total_revalued = float(latest["amount_eur_revalued_num"].sum())
@@ -828,10 +834,11 @@ def build_public_payload():
         "interest_rates": rates,
         "sources": build_sources(),
         "notes": [
-            "I valori monetari Banca d'Italia sono in milioni di euro; nelle visualizzazioni sono convertiti anche in miliardi di euro.",
+            "Gli importi della Banca d’Italia sono espressi in milioni di euro e vengono divisi per mille per presentarli in miliardi.",
             "Ogni composizione usa il debito lordo alla data comune più recente. La raccolta postale è già inclusa in monete e depositi. I prestiti delle istituzioni europee figurano separatamente.",
             "I tassi selezionabili sono serie mensili Banca d'Italia sui rendimenti lordi all'emissione dei titoli di Stato.",
             "Gli interessi passivi delle Amministrazioni pubbliche sono la voce D41PAY di Eurostat. Sono flussi annui, espressi in miliardi di euro o in percentuale del PIL.",
+            "Nel calendario MEF ogni codice ISIN identifica un titolo in circolazione alla data del prospetto. Sono esclusi i titoli già scaduti e i prestiti europei SURE e NextGenerationEU.",
             "La vita media del debito è quella pubblicata dalla Banca d’Italia nella tavola TCCE0325. Per i soli titoli del Tesoro si usa la media delle scadenze residue, ponderata per il circolante rivalutato alla data del prospetto MEF.",
         ],
     }
